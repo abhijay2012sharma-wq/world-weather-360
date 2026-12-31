@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Offline — WORLD WEATHER 360</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #070d18; color: #f1f5f9; display: grid; place-items: center; min-height: 100vh; text-align: center; padding: 24px; }
+    .card { max-width: 400px; background: #0d1626; border: 1px solid rgba(148,163,184,0.2); border-radius: 20px; padding: 32px; }
+    h1 { font-size: 20px; margin: 0 0 12px; color: #38bdf8; }
+    p { font-size: 14px; color: #94a3b8; line-height: 1.5; margin: 0 0 20px; }
+    button { background: #38bdf8; color: #070d18; border: none; padding: 10px 20px; border-radius: 10px; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>You are offline</h1>
+    <p>Live weather observations, forecasts, radar frames, and alerts require an active internet connection. Previously cached locations remain accessible once you reconnect.</p>
+    <button onclick="location.reload()">Try Again</button>
+  </div>
+</body>
+</html>
