@@ -15,6 +15,7 @@
     "@types/topojson-client": "^3.1.5",
     "leaflet": "^1.9.4",
     "lucide-react": "^1.97.0",
+    "maplibre-gl": "^6.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "recharts": "^3.11.3",

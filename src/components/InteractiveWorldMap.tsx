@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import L from 'leaflet';
+import { Map as MapLibreMap, Marker } from 'maplibre-gl';
+import type { GeoJSONSource, MapMouseEvent, StyleSpecification } from 'maplibre-gl';
 import { feature } from 'topojson-client';
 import type { Topology, GeometryCollection } from 'topojson-specification';
 import countriesAtlas from 'world-atlas/countries-110m.json';
@@ -16,6 +17,9 @@ import {
   Minus,
   Globe2,
   EyeOff,
+  RotateCw,
+  Compass,
+  Box,
 } from 'lucide-react';
 import type {
   BatchWeatherPoint,
@@ -30,7 +34,6 @@ import {
   formatTemp,
   formatTempShort,
   getTempColor,
-  getTempRGB,
 } from '../utils/weatherUtils';
 import { GLOBAL_CITIES } from '../data/worldLocations';
 import { buildRadarTileUrl } from '../services/radarService';
@@ -52,46 +55,166 @@ interface InteractiveWorldMapProps {
   userLocation: GeoLocation | null;
   onSelectLocation: (loc: GeoLocation) => void;
   onMapClickCoords: (lat: number, lon: number) => void;
-  highlightedCountryCode?: string | null;
 }
 
-const TILE_URLS: Record<MapStyle, { url: string; attribution: string; maxZoom: number }> = {
-  dark: {
-    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-    attribution: '&copy; Esri, HERE, Garmin, OpenStreetMap',
-    maxZoom: 16,
-  },
-  standard: {
-    url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-    attribution: '&copy; OpenStreetMap contributors',
-    maxZoom: 19,
-  },
+const STYLE_CONFIG: Record<
+  MapStyle,
+  {
+    label: string;
+    tiles: string[];
+    labelsTiles?: string[];
+    attribution: string;
+    maxZoom: number;
+  }
+> = {
   satellite: {
-    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-    attribution: '&copy; Esri, Maxar, Earthstar Geographics',
+    label: 'Google Earth 3D',
+    tiles: [
+      'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    ],
+    labelsTiles: [
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+    ],
+    attribution: '© Esri, Maxar, Earthstar Geographics, OpenStreetMap',
     maxZoom: 18,
   },
+  standard: {
+    label: 'Colorful Streets',
+    tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+    attribution: '© OpenStreetMap contributors',
+    maxZoom: 19,
+  },
   terrain: {
-    url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
-    attribution: '&copy; OpenTopoMap &copy; OpenStreetMap',
+    label: '3D Terrain',
+    tiles: ['https://tile.opentopomap.org/{z}/{x}/{y}.png'],
+    attribution: '© OpenTopoMap © OpenStreetMap',
+    maxZoom: 16,
+  },
+  dark: {
+    label: 'Dark Station',
+    tiles: [
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
+    ],
+    attribution: '© Esri, HERE, Garmin, OpenStreetMap',
     maxZoom: 16,
   },
 };
+
+function buildBaseStyle(
+  styleKey: MapStyle,
+  isGlobe: boolean,
+  countriesGeoJson: GeoJSON.FeatureCollection,
+  showBoundaries: boolean
+): StyleSpecification {
+  const cfg = STYLE_CONFIG[styleKey];
+  const sources: StyleSpecification['sources'] = {
+    'ww360-base': {
+      type: 'raster',
+      tiles: cfg.tiles,
+      tileSize: 256,
+      maxzoom: cfg.maxZoom,
+      attribution: cfg.attribution,
+    },
+    'ww360-countries': {
+      type: 'geojson',
+      data: countriesGeoJson,
+    },
+    'ww360-heatmap': {
+      type: 'geojson',
+      data: { type: 'FeatureCollection', features: [] },
+    },
+  };
+
+  const layers: StyleSpecification['layers'] = [
+    {
+      id: 'ww360-base-layer',
+      type: 'raster',
+      source: 'ww360-base',
+      paint: {
+        'raster-saturation': styleKey === 'satellite' ? 0.18 : 0.08,
+        'raster-contrast': styleKey === 'satellite' ? 0.08 : 0,
+      },
+    },
+    {
+      id: 'ww360-heatmap-layer',
+      type: 'heatmap',
+      source: 'ww360-heatmap',
+      paint: {
+        'heatmap-weight': ['interpolate', ['linear'], ['get', 'temp'], -25, 0.25, 42, 1.0],
+        'heatmap-intensity': ['interpolate', ['linear'], ['zoom'], 0, 0.85, 5, 1.25],
+        'heatmap-color': [
+          'interpolate',
+          ['linear'],
+          ['heatmap-density'],
+          0, 'rgba(29, 78, 216, 0)',
+          0.18, 'rgba(37, 99, 235, 0.55)',
+          0.36, 'rgba(56, 189, 248, 0.6)',
+          0.54, 'rgba(16, 185, 129, 0.62)',
+          0.7, 'rgba(234, 179, 8, 0.68)',
+          0.85, 'rgba(249, 115, 22, 0.76)',
+          1, 'rgba(239, 68, 68, 0.86)',
+        ],
+        'heatmap-radius': ['interpolate', ['linear'], ['zoom'], 0, 52, 3, 95, 6, 150],
+        'heatmap-opacity': 0.5,
+      },
+    },
+    {
+      id: 'ww360-country-borders',
+      type: 'line',
+      source: 'ww360-countries',
+      layout: {
+        visibility: showBoundaries ? 'visible' : 'none',
+      },
+      paint: {
+        'line-color': styleKey === 'satellite' ? 'rgba(255,255,255,0.45)' : 'rgba(56,189,248,0.45)',
+        'line-width': 1,
+      },
+    },
+  ];
+
+  if (cfg.labelsTiles) {
+    sources['ww360-labels'] = {
+      type: 'raster',
+      tiles: cfg.labelsTiles,
+      tileSize: 256,
+      maxzoom: cfg.maxZoom,
+    };
+    layers.push({
+      id: 'ww360-labels-layer',
+      type: 'raster',
+      source: 'ww360-labels',
+      paint: {
+        'raster-opacity': 0.92,
+      },
+    });
+  }
+
+  return {
+    version: 8,
+    projection: { type: isGlobe ? 'globe' : 'mercator' },
+    sky: {
+      'sky-color': '#0b1e3b',
+      'horizon-color': '#38bdf8',
+      'fog-color': '#0b1930',
+      'sky-horizon-blend': 0.45,
+      'horizon-fog-blend': 0.5,
+      'fog-ground-blend': 0.4,
+      'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 0.95, 6, 0.35],
+    },
+    sources,
+    layers,
+  };
+}
 
 const GOOGLE_DARK_STYLES = [
   { elementType: 'geometry', stylers: [{ color: '#0b1424' }] },
   { elementType: 'labels.text.stroke', stylers: [{ color: '#0b1424' }] },
   { elementType: 'labels.text.fill', stylers: [{ color: '#94a3b8' }] },
   { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#060c17' }] },
-  { featureType: 'administrative.country', elementType: 'geometry.stroke', stylers: [{ color: '#334155' }] },
-  { featureType: 'administrative.province', elementType: 'geometry.stroke', stylers: [{ color: '#1e293b' }] },
-  { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#1e293b' }] },
-  { featureType: 'road', elementType: 'labels', stylers: [{ visibility: 'off' }] },
 ];
 
 export function InteractiveWorldMap({
   unit,
-  theme,
   mapStyle,
   onChangeMapStyle,
   overlayLayer,
@@ -107,24 +230,25 @@ export function InteractiveWorldMap({
   onMapClickCoords,
 }: InteractiveWorldMapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const leafletMapRef = useRef<L.Map | null>(null);
-  const baseTileRef = useRef<L.TileLayer | null>(null);
-  const boundaryLayerRef = useRef<L.GeoJSON | null>(null);
-  const radarTileRef = useRef<L.TileLayer | null>(null);
-  const markersLayerRef = useRef<L.LayerGroup | null>(null);
-  const userMarkerRef = useRef<L.CircleMarker | null>(null);
+  const mapRef = useRef<MapLibreMap | null>(null);
+  const markersRef = useRef<Marker[]>([]);
+  const userMarkerRef = useRef<Marker | null>(null);
+  const spinFrameRef = useRef<number | null>(null);
+  const styleReadyRef = useRef(false);
 
-  const [zoom, setZoom] = useState(2.5);
+  const [isGlobe, setIsGlobe] = useState(true);
+  const [autoRotate, setAutoRotate] = useState(true);
+  const [isTilted, setIsTilted] = useState(false);
+  const [zoom, setZoom] = useState(2.15);
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
   const [radarIndex, setRadarIndex] = useState(0);
   const [radarPlaying, setRadarPlaying] = useState(false);
-  const [mapEngine, setMapEngine] = useState<'leaflet' | 'google'>('leaflet');
+  const [mapEngine, setMapEngine] = useState<'globe' | 'google'>('globe');
   const [googleError, setGoogleError] = useState<string | null>(null);
 
   const countriesGeoJson = useMemo(() => {
     const topo = countriesAtlas as unknown as Topology<{ countries: GeometryCollection }>;
-    return feature(topo, topo.objects.countries);
+    return feature(topo, topo.objects.countries) as unknown as GeoJSON.FeatureCollection;
   }, []);
 
   const radarFrames = useMemo(() => {
@@ -138,7 +262,6 @@ export function InteractiveWorldMap({
     }
   }, [radarFrames.length, radarData?.past.length]);
 
-  // Radar animation playback loop
   useEffect(() => {
     if (!radarPlaying || overlayLayer !== 'radar' || radarFrames.length === 0) return;
     const id = setInterval(() => {
@@ -147,7 +270,71 @@ export function InteractiveWorldMap({
     return () => clearInterval(id);
   }, [radarPlaying, overlayLayer, radarFrames.length]);
 
-  // Attempt Google Maps if API key is configured; otherwise initialize interactive Leaflet map
+  // Sync GeoJSON heatmap + overlay visibility + radar tiles onto MapLibre globe
+  const syncOverlays = (map: MapLibreMap) => {
+    if (!map.isStyleLoaded()) return;
+
+    // 1. Real Open-Meteo temperature heatmap source
+    const heatSrc = map.getSource('ww360-heatmap') as GeoJSONSource | undefined;
+    if (heatSrc) {
+      const features: GeoJSON.Feature[] = heatmapPoints.map((pt) => ({
+        type: 'Feature',
+        properties: { temp: pt.temperature },
+        geometry: {
+          type: 'Point',
+          coordinates: [pt.longitude, pt.latitude],
+        },
+      }));
+      heatSrc.setData({ type: 'FeatureCollection', features });
+    }
+
+    if (map.getLayer('ww360-heatmap-layer')) {
+      map.setLayoutProperty(
+        'ww360-heatmap-layer',
+        'visibility',
+        overlayLayer === 'temperature' ? 'visible' : 'none'
+      );
+    }
+
+    // 2. Country boundaries toggle
+    if (map.getLayer('ww360-country-borders')) {
+      map.setLayoutProperty(
+        'ww360-country-borders',
+        'visibility',
+        showBoundaries ? 'visible' : 'none'
+      );
+    }
+
+    // 3. RainViewer animated radar layer
+    const activeFrame = radarFrames[radarIndex];
+    if (overlayLayer === 'radar' && radarData && activeFrame) {
+      const tileUrl = buildRadarTileUrl(radarData.host, activeFrame.path, 4);
+      if (map.getLayer('ww360-radar-layer')) map.removeLayer('ww360-radar-layer');
+      if (map.getSource('ww360-radar')) map.removeSource('ww360-radar');
+
+      map.addSource('ww360-radar', {
+        type: 'raster',
+        tiles: [tileUrl],
+        tileSize: 256,
+        maxzoom: 7,
+      });
+      const beforeId = map.getLayer('ww360-labels-layer') ? 'ww360-labels-layer' : undefined;
+      map.addLayer(
+        {
+          id: 'ww360-radar-layer',
+          type: 'raster',
+          source: 'ww360-radar',
+          paint: { 'raster-opacity': 0.72 },
+        },
+        beforeId
+      );
+    } else {
+      if (map.getLayer('ww360-radar-layer')) map.removeLayer('ww360-radar-layer');
+      if (map.getSource('ww360-radar')) map.removeSource('ww360-radar');
+    }
+  };
+
+  // Initialize 3D Globe (MapLibre GL) or Google Maps if API key is configured
   useEffect(() => {
     if (!containerRef.current) return;
 
@@ -161,20 +348,21 @@ export function InteractiveWorldMap({
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const gm = (window as any).google.maps;
           const map = new gm.Map(containerRef.current, {
-            center: { lat: 20, lng: 35 },
+            center: { lat: 20, lng: 78 },
             zoom: 3,
             minZoom: 2,
             maxZoom: 18,
             mapTypeId: mapStyle === 'satellite' ? 'hybrid' : mapStyle === 'terrain' ? 'terrain' : 'roadmap',
             styles: mapStyle === 'dark' ? GOOGLE_DARK_STYLES : undefined,
+            tilt: 45,
             disableDefaultUI: true,
             gestureHandling: 'greedy',
           });
           map.data.addGeoJson(countriesGeoJson);
           map.data.setStyle({
             fillOpacity: 0,
-            strokeColor: '#38bdf8',
-            strokeOpacity: 0.25,
+            strokeColor: '#ffffff',
+            strokeOpacity: 0.35,
             strokeWeight: 1,
           });
           map.addListener('click', (e: { latLng: { lat: () => number; lng: () => number } }) => {
@@ -184,157 +372,161 @@ export function InteractiveWorldMap({
         .catch((err) => {
           if (cancelled) return;
           setGoogleError((err as Error).message);
-          setMapEngine('leaflet');
+          setMapEngine('globe');
         });
       return () => {
         cancelled = true;
       };
     }
 
-    // Leaflet interactive map engine
-    if (leafletMapRef.current) return;
+    if (mapRef.current) return;
 
-    const map = L.map(containerRef.current, {
-      center: [16, 12],
-      zoom: 2.1,
-      minZoom: 1.5,
+    const map = new MapLibreMap({
+      container: containerRef.current,
+      style: buildBaseStyle(mapStyle, isGlobe, countriesGeoJson, showBoundaries),
+      center: [72, 22], // Opens centered on India / Asia / Europe colorful Earth view!
+      zoom: 2.15,
+      minZoom: 1.2,
       maxZoom: 16,
-      zoomControl: false,
-      worldCopyJump: true,
-      preferCanvas: true,
+      pitch: 12,
+      bearing: 0,
+      attributionControl: { compact: true },
     });
 
-    const initialStyle = TILE_URLS[mapStyle];
-    baseTileRef.current = L.tileLayer(initialStyle.url, {
-      attribution: initialStyle.attribution,
-      maxZoom: initialStyle.maxZoom,
-    }).addTo(map);
-
-    markersLayerRef.current = L.layerGroup().addTo(map);
-
-    map.on('zoomend moveend', () => {
-      setZoom(map.getZoom());
-      drawHeatmap();
+    map.on('load', () => {
+      styleReadyRef.current = true;
+      syncOverlays(map);
     });
 
-    map.on('click', (e: L.LeafletMouseEvent) => {
-      onMapClickCoords(e.latlng.lat, e.latlng.lng);
+    map.on('style.load', () => {
+      styleReadyRef.current = true;
+      syncOverlays(map);
     });
 
-    leafletMapRef.current = map;
+    const updateZoom = () => setZoom(map.getZoom());
+    map.on('zoomend', updateZoom);
+    map.on('moveend', updateZoom);
 
-    setTimeout(() => {
-      map.invalidateSize();
-      drawHeatmap();
-    }, 150);
+    // Pause auto-rotation immediately whenever user interacts
+    const stopSpin = () => setAutoRotate(false);
+    map.on('dragstart', stopSpin);
+    map.on('wheel', stopSpin);
+    map.on('touchstart', stopSpin);
+
+    map.on('click', (e: MapMouseEvent) => {
+      setAutoRotate(false);
+      onMapClickCoords(e.lngLat.lat, e.lngLat.lng);
+    });
+
+    mapRef.current = map;
 
     return () => {
+      if (spinFrameRef.current) cancelAnimationFrame(spinFrameRef.current);
       map.remove();
-      leafletMapRef.current = null;
+      mapRef.current = null;
+      styleReadyRef.current = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Update base tile layer when map style changes
+  // Gentle Google Earth auto-rotation loop
   useEffect(() => {
-    const map = leafletMapRef.current;
-    if (!map) return;
-    if (baseTileRef.current) {
-      map.removeLayer(baseTileRef.current);
-    }
-    const cfg = TILE_URLS[mapStyle];
-    baseTileRef.current = L.tileLayer(cfg.url, {
-      attribution: cfg.attribution,
-      maxZoom: cfg.maxZoom,
-    }).addTo(map);
-    baseTileRef.current.bringToBack();
-  }, [mapStyle]);
-
-  // Real Natural Earth GeoJSON country boundaries
-  useEffect(() => {
-    const map = leafletMapRef.current;
-    if (!map) return;
-
-    if (boundaryLayerRef.current) {
-      map.removeLayer(boundaryLayerRef.current);
-      boundaryLayerRef.current = null;
+    const map = mapRef.current;
+    if (!map || !autoRotate || !isGlobe) {
+      if (spinFrameRef.current) {
+        cancelAnimationFrame(spinFrameRef.current);
+        spinFrameRef.current = null;
+      }
+      return;
     }
 
-    if (!showBoundaries) return;
+    let lastTime = performance.now();
+    const spin = (now: number) => {
+      const dt = (now - lastTime) / 1000;
+      lastTime = now;
+      const z = map.getZoom();
+      if (z < 4.5 && !map.isMoving()) {
+        const c = map.getCenter();
+        c.lng += dt * 3.8; // Smooth gentle Earth rotation
+        map.jumpTo({ center: c });
+      }
+      spinFrameRef.current = requestAnimationFrame(spin);
+    };
+    spinFrameRef.current = requestAnimationFrame(spin);
 
-    boundaryLayerRef.current = L.geoJSON(countriesGeoJson as GeoJSON.GeoJsonObject, {
-      interactive: false,
-      style: {
-        color: theme === 'dark' ? '#38bdf8' : '#0284c7',
-        weight: 0.9,
-        opacity: theme === 'dark' ? 0.28 : 0.35,
-        fillOpacity: 0,
-      },
-    }).addTo(map);
-  }, [showBoundaries, countriesGeoJson, theme]);
+    return () => {
+      if (spinFrameRef.current) cancelAnimationFrame(spinFrameRef.current);
+    };
+  }, [autoRotate, isGlobe]);
 
-  // Fly to target center when user searches or picks a country/state
+  // Update map style or 3D Globe vs 2D Flat projection
   useEffect(() => {
-    const map = leafletMapRef.current;
+    const map = mapRef.current;
+    if (!map || !styleReadyRef.current) return;
+    map.setStyle(buildBaseStyle(mapStyle, isGlobe, countriesGeoJson, showBoundaries));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mapStyle, isGlobe]);
+
+  // Re-sync overlays whenever heatmap, radar, or boundaries change
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleReadyRef.current) return;
+    syncOverlays(map);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [heatmapPoints, overlayLayer, showBoundaries, radarData, radarIndex]);
+
+  // Fly smoothly to searched location / country / state
+  useEffect(() => {
+    const map = mapRef.current;
     if (!map || !targetCenter) return;
-    map.flyTo([targetCenter.lat, targetCenter.lon], targetCenter.zoom, {
-      duration: 1.1,
+    setAutoRotate(false);
+    map.flyTo({
+      center: [targetCenter.lon, targetCenter.lat],
+      zoom: Math.max(targetCenter.zoom, 1.8),
+      pitch: targetCenter.zoom >= 5 ? 48 : 18,
+      duration: 1800,
+      essential: true,
     });
   }, [targetCenter]);
 
-  // User location pulse dot
+  // User GPS marker
   useEffect(() => {
-    const map = leafletMapRef.current;
+    const map = mapRef.current;
     if (!map) return;
     if (userMarkerRef.current) {
-      map.removeLayer(userMarkerRef.current);
+      userMarkerRef.current.remove();
       userMarkerRef.current = null;
     }
     if (!userLocation) return;
 
-    userMarkerRef.current = L.circleMarker([userLocation.latitude, userLocation.longitude], {
-      radius: 8,
-      color: '#ffffff',
-      weight: 2.5,
-      fillColor: '#38bdf8',
-      fillOpacity: 1,
-    })
-      .bindTooltip('Your location', { direction: 'top', offset: [0, -8] })
+    const el = document.createElement('div');
+    el.style.width = '18px';
+    el.style.height = '18px';
+    el.style.borderRadius = '9999px';
+    el.style.background = '#38bdf8';
+    el.style.border = '3px solid #ffffff';
+    el.style.boxShadow = '0 0 0 6px rgba(56,189,248,0.35), 0 4px 12px rgba(0,0,0,0.5)';
+
+    userMarkerRef.current = new Marker({ element: el })
+      .setLngLat([userLocation.longitude, userLocation.latitude])
       .addTo(map);
   }, [userLocation]);
 
-  // Radar tile overlay
+  // Live Open-Meteo temperature markers floating cleanly on the 3D globe
   useEffect(() => {
-    const map = leafletMapRef.current;
+    const map = mapRef.current;
     if (!map) return;
 
-    if (radarTileRef.current) {
-      map.removeLayer(radarTileRef.current);
-      radarTileRef.current = null;
-    }
+    markersRef.current.forEach((m) => m.remove());
+    markersRef.current = [];
 
-    if (overlayLayer !== 'radar' || !radarData || radarFrames.length === 0) return;
-
-    const frame = radarFrames[radarIndex];
-    if (!frame) return;
-
-    const tileUrl = buildRadarTileUrl(radarData.host, frame.path, 4);
-    radarTileRef.current = L.tileLayer(tileUrl, {
-      opacity: 0.68,
-      maxNativeZoom: 7,
-      maxZoom: 16,
-      attribution: 'Radar: RainViewer',
-    }).addTo(map);
-  }, [overlayLayer, radarData, radarFrames, radarIndex]);
-
-  // Zoom-aware temperature markers
-  useEffect(() => {
-    const group = markersLayerRef.current;
-    if (!group) return;
-    group.clearLayers();
-
-    const showRegional = zoom >= 3.8;
-    const citiesToShow = GLOBAL_CITIES.filter((c) => (showRegional ? c.isRegional : c.isMajor));
+    const showRegional = zoom >= 3.6;
+    const citiesToShow = GLOBAL_CITIES.filter((c) => {
+      if (showRegional) return c.isRegional;
+      // Avoid tight overlaps on the global sphere
+      if (zoom < 2.8 && (c.id === 'ca-toronto' || c.id === 'fr-paris')) return false;
+      return c.isMajor;
+    });
 
     citiesToShow.forEach((city) => {
       const w = cityWeather.get(city.id);
@@ -342,105 +534,71 @@ export function InteractiveWorldMap({
       const bg = w ? getTempColor(w.temperature) : '#334155';
       const desc = w ? decodeWmoCode(w.weatherCode).label : 'Loading live data';
 
-      const icon = L.divIcon({
-        className: 'ww360-temp-pill',
-        html: `<div class="ww360-marker" style="background:${bg}cc" title="${city.name}: ${desc}">
-          <span class="ww360-city">${city.name}</span>
-          <span class="ww360-temp">${tempText}</span>
-        </div>`,
-        iconSize: [0, 0],
-        iconAnchor: [40, 14],
-      });
+      const el = document.createElement('div');
+      el.className = 'ww360-marker';
+      el.style.background = `linear-gradient(135deg, ${bg}ee, ${bg}aa)`;
+      el.title = `${city.name}: ${desc}`;
+      el.innerHTML = `<span class="ww360-city">${city.name}</span><span class="ww360-temp">${tempText}</span>`;
 
-      const marker = L.marker([city.latitude, city.longitude], { icon });
-      marker.on('click', (e) => {
-        L.DomEvent.stopPropagation(e);
+      el.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        setAutoRotate(false);
         onSelectLocation(city);
       });
-      marker.addTo(group);
+
+      const marker = new Marker({
+        element: el,
+        anchor: 'center',
+      })
+        .setLngLat([city.longitude, city.latitude])
+        .addTo(map);
+
+      markersRef.current.push(marker);
     });
   }, [cityWeather, zoom, unit, onSelectLocation]);
 
-  // Real Open-Meteo grid temperature heatmap canvas renderer
-  const drawHeatmap = () => {
-    const canvas = canvasRef.current;
-    const map = leafletMapRef.current;
-    if (!canvas || !map) return;
-
-    const size = map.getSize();
-    if (canvas.width !== size.x || canvas.height !== size.y) {
-      canvas.width = size.x;
-      canvas.height = size.y;
-    }
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-    if (overlayLayer !== 'temperature' || heatmapPoints.length === 0) return;
-
-    const z = map.getZoom();
-    // Scale smoothing radius cleanly with map zoom so the real grid points blend smoothly
-    const radius = Math.max(70, Math.min(280, 68 * Math.pow(1.48, z - 1.8)));
-
-    heatmapPoints.forEach((pt) => {
-      const point = map.latLngToContainerPoint([pt.latitude, pt.longitude]);
-      if (
-        point.x < -radius ||
-        point.x > size.x + radius ||
-        point.y < -radius ||
-        point.y > size.y + radius
-      ) {
-        return;
-      }
-
-      const [r, g, b] = getTempRGB(pt.temperature);
-      const grad = ctx.createRadialGradient(point.x, point.y, 0, point.x, point.y, radius);
-      grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, 0.42)`);
-      grad.addColorStop(0.5, `rgba(${r}, ${g}, ${b}, 0.18)`);
-      grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
-
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(point.x, point.y, radius, 0, Math.PI * 2);
-      ctx.fill();
+  const handleZoomIn = () => {
+    setAutoRotate(false);
+    mapRef.current?.zoomIn({ duration: 350 });
+  };
+  const handleZoomOut = () => {
+    setAutoRotate(false);
+    mapRef.current?.zoomOut({ duration: 350 });
+  };
+  const handleResetWorld = () => {
+    mapRef.current?.flyTo({
+      center: [72, 22],
+      zoom: 2.15,
+      pitch: 12,
+      bearing: 0,
+      duration: 1200,
     });
   };
-
-  useEffect(() => {
-    drawHeatmap();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [heatmapPoints, overlayLayer, zoom]);
-
-  const handleZoomIn = () => leafletMapRef.current?.zoomIn();
-  const handleZoomOut = () => leafletMapRef.current?.zoomOut();
-  const handleResetWorld = () => leafletMapRef.current?.flyTo([16, 12], 2.1, { duration: 0.9 });
+  const handleToggleTilt = () => {
+    const next = !isTilted;
+    setIsTilted(next);
+    setAutoRotate(false);
+    mapRef.current?.easeTo({
+      pitch: next ? 58 : 10,
+      bearing: next ? -18 : 0,
+      duration: 700,
+    });
+  };
 
   const activeRadarFrame = radarFrames[radarIndex];
 
   return (
-    <div className="relative w-full h-full overflow-hidden">
-      {/* Interactive map canvas */}
+    <div className="relative w-full h-full overflow-hidden ww360-space-stars bg-[#02050c]">
+      {/* 3D Globe / Google Maps container */}
       <div ref={containerRef} className="w-full h-full" id="world-map-container" />
 
-      {/* Synchronized Open-Meteo temperature heatmap canvas overlay */}
-      <canvas
-        ref={canvasRef}
-        className="pointer-events-none fixed inset-0 z-[400] transition-opacity duration-300"
-        style={{ opacity: overlayLayer === 'temperature' ? 0.92 : 0 }}
-      />
-
-      {/* Provider badge (honest indicator of active map engine) */}
+      {/* Active engine badge */}
       <div className="fixed top-[68px] left-3 sm:left-4 z-[600] pointer-events-auto flex flex-col gap-1.5">
         <div className="glass-panel px-2.5 py-1 rounded-full flex items-center gap-1.5 text-[10px] font-medium text-[var(--text-secondary)]">
-          <span
-            className={`w-1.5 h-1.5 rounded-full ${
-              mapEngine === 'google' ? 'bg-emerald-400' : 'bg-sky-400'
-            }`}
-          />
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse-soft" />
           {mapEngine === 'google'
-            ? 'Google Maps Platform'
-            : 'Interactive World Map · Open-Meteo Live Grid'}
+            ? 'Google Maps 3D Platform'
+            : `${isGlobe ? '3D Earth Globe' : '2D World Map'} · ${STYLE_CONFIG[mapStyle].label}`}
         </div>
         {googleError && (
           <div className="glass-panel px-2.5 py-1 rounded-lg text-[10px] text-amber-400 max-w-xs">
@@ -449,19 +607,19 @@ export function InteractiveWorldMap({
         )}
       </div>
 
-      {/* Right-side floating map controls */}
+      {/* Right-side floating 3D & weather layer controls */}
       <div className="fixed right-3 sm:right-4 top-[72px] z-[600] flex flex-col gap-2">
-        {/* Overlay switcher */}
+        {/* Weather Overlays */}
         <div className="glass-panel rounded-2xl p-1 flex flex-col gap-1">
           <button
             id="btn-overlay-temp"
             onClick={() => onChangeOverlayLayer('temperature')}
             className={`p-2 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
               overlayLayer === 'temperature'
-                ? 'bg-sky-500/22 text-sky-400'
-                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                ? 'bg-sky-500/28 text-sky-300'
+                : 'text-[var(--text-muted)] hover:text-white'
             }`}
-            title="Temperature Heatmap (Open-Meteo Grid)"
+            title="Temperature Heatmap (Open-Meteo 3D Grid)"
           >
             <Flame className="w-4 h-4" />
           </button>
@@ -470,8 +628,8 @@ export function InteractiveWorldMap({
             onClick={() => onChangeOverlayLayer('radar')}
             className={`p-2 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
               overlayLayer === 'radar'
-                ? 'bg-sky-500/22 text-sky-400'
-                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                ? 'bg-sky-500/28 text-sky-300'
+                : 'text-[var(--text-muted)] hover:text-white'
             }`}
             title="Live Precipitation Radar (RainViewer)"
           >
@@ -482,16 +640,54 @@ export function InteractiveWorldMap({
             onClick={() => onChangeOverlayLayer('none')}
             className={`p-2 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
               overlayLayer === 'none'
-                ? 'bg-sky-500/22 text-sky-400'
-                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                ? 'bg-sky-500/28 text-sky-300'
+                : 'text-[var(--text-muted)] hover:text-white'
             }`}
-            title="Hide overlay"
+            title="Pure Satellite Earth (Hide Weather Overlay)"
           >
             <EyeOff className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Map style & boundaries */}
+        {/* 3D Earth Controls: Globe/2D, Tilt 3D, Auto-Rotate */}
+        {mapEngine === 'globe' && (
+          <div className="glass-panel rounded-2xl p-1 flex flex-col gap-1">
+            <button
+              id="btn-toggle-globe"
+              onClick={() => setIsGlobe((g) => !g)}
+              className={`p-2 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                isGlobe ? 'bg-emerald-500/22 text-emerald-300' : 'text-[var(--text-muted)] hover:text-white'
+              }`}
+              title={isGlobe ? 'Switch to 2D Flat Map' : 'Switch to 3D Earth Globe'}
+            >
+              <Globe2 className="w-4 h-4" />
+            </button>
+            <button
+              id="btn-toggle-tilt"
+              onClick={handleToggleTilt}
+              className={`p-2 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                isTilted ? 'bg-sky-500/25 text-sky-300' : 'text-[var(--text-muted)] hover:text-white'
+              }`}
+              title="Toggle 3D Horizon Tilt"
+            >
+              <Box className="w-4 h-4" />
+            </button>
+            <button
+              id="btn-toggle-spin"
+              onClick={() => setAutoRotate((r) => !r)}
+              className={`p-2 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                autoRotate && isGlobe
+                  ? 'bg-amber-500/22 text-amber-300'
+                  : 'text-[var(--text-muted)] hover:text-white'
+              }`}
+              title={autoRotate ? 'Pause 3D Globe Rotation' : 'Rotate 3D Globe'}
+            >
+              <RotateCw className={`w-4 h-4 ${autoRotate && isGlobe ? 'animate-spin' : ''}`} style={{ animationDuration: '6s' }} />
+            </button>
+          </div>
+        )}
+
+        {/* Map style picker */}
         <div className="relative">
           <button
             id="btn-map-layers"
@@ -499,38 +695,38 @@ export function InteractiveWorldMap({
             className={`glass-panel p-2.5 rounded-2xl flex items-center justify-center transition-colors cursor-pointer ${
               styleMenuOpen ? 'text-sky-400 border-sky-400/50' : 'text-[var(--text-secondary)]'
             }`}
-            title="Map style & boundaries"
+            title="Colorful Map Styles & Borders"
           >
             <Layers className="w-4 h-4" />
           </button>
 
           {styleMenuOpen && (
-            <div className="glass-panel absolute right-full mr-2 top-0 rounded-2xl p-2 w-40 flex flex-col gap-1">
+            <div className="glass-panel absolute right-full mr-2 top-0 rounded-2xl p-2 w-44 flex flex-col gap-1">
               <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                 Map Style
               </div>
-              {(['dark', 'standard', 'satellite', 'terrain'] as MapStyle[]).map((s) => (
+              {(['satellite', 'standard', 'terrain', 'dark'] as MapStyle[]).map((s) => (
                 <button
                   key={s}
                   onClick={() => {
                     onChangeMapStyle(s);
                     setStyleMenuOpen(false);
                   }}
-                  className={`px-2.5 py-1.5 rounded-xl text-xs font-medium text-left capitalize flex items-center gap-2 cursor-pointer ${
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-medium text-left flex items-center gap-2 cursor-pointer ${
                     mapStyle === s
-                      ? 'bg-sky-500/20 text-sky-400'
+                      ? 'bg-sky-500/22 text-sky-300'
                       : 'text-[var(--text-secondary)] hover:bg-slate-500/15'
                   }`}
                 >
-                  <MapIcon className="w-3.5 h-3.5" />
-                  {s}
+                  <MapIcon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{STYLE_CONFIG[s].label}</span>
                 </button>
               ))}
               <div className="my-1 border-t border-[var(--border-subtle)]" />
               <button
                 onClick={onToggleBoundaries}
                 className={`px-2.5 py-1.5 rounded-xl text-xs font-medium text-left flex items-center justify-between cursor-pointer ${
-                  showBoundaries ? 'text-sky-400' : 'text-[var(--text-muted)]'
+                  showBoundaries ? 'text-sky-300' : 'text-[var(--text-muted)]'
                 }`}
               >
                 <span>Borders</span>
@@ -540,8 +736,8 @@ export function InteractiveWorldMap({
           )}
         </div>
 
-        {/* Zoom controls */}
-        {mapEngine === 'leaflet' && (
+        {/* Zoom & Reset */}
+        {mapEngine === 'globe' && (
           <div className="glass-panel rounded-2xl p-1 flex flex-col gap-1">
             <button
               onClick={handleZoomIn}
@@ -560,16 +756,16 @@ export function InteractiveWorldMap({
             <button
               onClick={handleResetWorld}
               className="p-2 rounded-xl text-[var(--text-secondary)] hover:text-sky-400 transition-colors cursor-pointer"
-              aria-label="Reset world view"
-              title="Reset world view"
+              aria-label="Reset 3D Earth view"
+              title="Reset to 3D Earth View"
             >
-              <Globe2 className="w-4 h-4" />
+              <Compass className="w-4 h-4" />
             </button>
           </div>
         )}
       </div>
 
-      {/* Temperature color scale legend OR radar timeline player */}
+      {/* Temperature color scale legend OR live radar player */}
       {overlayLayer === 'temperature' && (
         <div className="fixed bottom-[82px] left-3 sm:left-4 z-[600] glass-panel rounded-2xl px-3 py-2 pointer-events-auto">
           <div className="flex items-center justify-between gap-4 mb-1">
@@ -577,7 +773,7 @@ export function InteractiveWorldMap({
               Thermal Scale
             </span>
             <span className="font-mono-num text-[9px] text-[var(--text-muted)]">
-              Open-Meteo Grid
+              3D Live Grid
             </span>
           </div>
           <div

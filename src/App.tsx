@@ -43,8 +43,8 @@ export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('world');
   const [unit, setUnit] = useState<TempUnit>(() => readStored('ww360_unit', 'C'));
   const [theme, setTheme] = useState<'dark' | 'light'>(() => readStored('ww360_theme', 'dark'));
-  const [mapStyle, setMapStyle] = useState<MapStyle>('dark');
-  const [overlayLayer, setOverlayLayer] = useState<OverlayLayer>('temperature');
+  const [mapStyle, setMapStyle] = useState<MapStyle>('satellite');
+  const [overlayLayer, setOverlayLayer] = useState<OverlayLayer>('none');
   const [showBoundaries, setShowBoundaries] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -102,13 +102,10 @@ export function App() {
     const root = document.documentElement;
     if (theme === 'dark') {
       root.classList.add('dark');
-      if (mapStyle === 'standard') setMapStyle('dark');
     } else {
       root.classList.remove('dark');
-      if (mapStyle === 'dark') setMapStyle('standard');
     }
     localStorage.setItem('ww360_theme', JSON.stringify(theme));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [theme]);
 
   useEffect(() => {
@@ -292,7 +289,7 @@ export function App() {
         onGoHome={() => {
           setActiveTab('world');
           setDrawerOpen(false);
-          setTargetCenter({ lat: 16, lon: 12, zoom: 2.1 });
+          setTargetCenter({ lat: 22, lon: 72, zoom: 2.15 });
         }}
       />
 
